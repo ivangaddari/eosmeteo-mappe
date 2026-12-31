@@ -1,0 +1,7 @@
+numpy==2.5.3
+matplotlib==3.11.2
+pillow==13.0.0
+requests==2.34.2
+paramiko==5.1.0
+eccodes==2.51.0
+tzdata==2026.6
