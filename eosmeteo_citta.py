@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """
 EosMeteo - Meteo citta': previsioni automatiche per i capoluoghi italiani e alcune localita' sarde.
-Versione 1.0
+Versione 1.2 - corretto il nome delle raffiche ECMWF; conserva ogni previsione in citta/archivio (servira' a "Il tuo giorno")
 
 Primi 3 giorni: ICON-2I (ItaliaMeteo, 2 km). Giorni successivi, fino al sesto: ECMWF IFS (9 km).
 Per ogni citta' sceglie il punto del modello piu' rappresentativo (terraferma, quota simile) e corregge la
 temperatura in base alla differenza di quota. Usa le funzioni di eosmeteo_mappe.py, che deve stare accanto.
 USO: doppio clic, oppure dal pianificatore di GitHub. Impostazioni in impostazioni.ini, come per le mappe.
 """
-import json, math, os, re, shutil, sys, threading, time, unicodedata
+import gzip, json, math, os, re, shutil, sys, threading, time, unicodedata
 import logging, logging.handlers
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -20,6 +20,7 @@ QUI = E.QUI
 LOCALE = QUI / "citta-dati"
 CARTELLA = "citta"  # dentro la cartella delle mappe sul sito
 STATO = "serie.json"
+da_archiviare = []  # (nome del file, run, previsioni) di ogni run elaborato in questo giro
 GRADI_PER_METRO = 0.0065
 UTC = timezone.utc
 
@@ -281,16 +282,24 @@ EC_FISSI = ("sp", "msl", "lsm")
 EC_FINE = 144
 
 
+EC_ALTRI_NOMI = {"10fg3": "10fg"}  # nelle scadenze piu' lontane ECMWF chiama cosi' la raffica massima
+
+
+class CampoMancante(DatiNonPronti):
+    """Il file c'e' ma non contiene un campo che serve: aspettare non basta, va sistemato lo script."""
+
+
 def ec_indice(run, ora, campi):
     pos = {}
     for riga in E.ecmwf_scarica(E.ecmwf_url(run, ora) + ".index").decode("utf-8").splitlines():
         if riga.strip():
             d = json.loads(riga)
-            if d.get("levtype") == "sfc" and d.get("param") in campi and str(d.get("step")).split("-")[-1] == str(ora):
-                pos[d["param"]] = (int(d["_offset"]), int(d["_length"]))
+            nome = EC_ALTRI_NOMI.get(d.get("param"), d.get("param"))
+            if d.get("levtype") == "sfc" and nome in campi and str(d.get("step")).split("-")[-1] == str(ora):
+                pos[nome] = (int(d["_offset"]), int(d["_length"]))
     mancano = set(campi) - set(pos)
     if mancano:
-        raise DatiNonPronti(f"ECMWF +{ora}h: mancano {sorted(mancano)}")
+        raise CampoMancante(f"ECMWF +{ora}h: mancano {sorted(mancano)}")
     return pos
 
 
@@ -300,6 +309,8 @@ def ec_pronto(run):
     try:
         ec_indice(run, EC_FINE, EC_CAMPI)
         return True
+    except CampoMancante:
+        raise
     except (DatiNonPronti, RuntimeError, ValueError) as e:
         motivo["ECMWF"] = str(e)[-160:]
         return False
@@ -359,7 +370,7 @@ def ec_fasce(run, da):
                 "p": controlla("pioggia", b["tp"] - a["tp"], -1, 500).clip(0), "s": (b["sf"] - a["sf"]).clip(0),
                 "u": (a["10u"] + b["10u"]) / 2, "v": (a["10v"] + b["10v"]) / 2,
                 "w": (np.hypot(a["10u"], a["10v"]) + np.hypot(b["10u"], b["10v"])) / 2,
-                "g": controlla("raffiche", b["10fg"], -1, 90), "n": controlla("nubi", (a["tcc"] + b["tcc"]) / 2, -1, 101)}
+                "g": controlla("raffiche", np.maximum(a["10fg"], b["10fg"]) if ore[n] <= 90 else b["10fg"], -1, 90), "n": controlla("nubi", (a["tcc"] + b["tcc"]) / 2, -1, 101)}
             a = b
     return out
 
@@ -450,6 +461,27 @@ def giorni(serie, c):
     return out
 
 
+CAMPI_ARCHIVIO = ("t", "tn", "tx", "p", "s", "w", "g", "d", "n", "r", "i")
+
+
+def archivia(sito=None):
+    """Conserva le previsioni di ogni run cosi' come sono uscite. Un problema qui non tocca il sito."""
+    cartella = LOCALE.parent / "citta-archivio"
+    cartella.mkdir(exist_ok=True)
+    for nome, run, serie in da_archiviare:
+        try:
+            ore = sorted(next(iter(serie.values())))
+            d = {"run": f"{run:%Y-%m-%dT%H:00:00Z}", "campi": CAMPI_ARCHIVIO, "fasce": ore,
+                 "citta": {s: [[f[o].get(c) for c in CAMPI_ARCHIVIO] for o in ore] for s, f in serie.items()}}
+            (cartella / nome).write_bytes(gzip.compress(json.dumps(d, separators=(",", ":")).encode("utf-8"), mtime=0))
+            if sito:
+                sito.crea(f"{sito.base}/{CARTELLA}/archivio")
+                sito.carica(cartella / nome, f"{CARTELLA}/archivio/{nome}")
+            log.info("Citta': previsione archiviata (%s)", nome)
+        except Exception as e:
+            log.error("Citta': archivio non aggiornato per %s: %s. Le previsioni sul sito sono a posto.", nome, e)
+
+
 # ------------------------------------------------------------------ giro
 def piu_recente(pronto, fatto):
     r = datetime.now(UTC)
@@ -484,6 +516,7 @@ def aggiorna(stato):
             log.info("Citta': scarico ICON-2I, run %s", E.testo_run(r))
             inizio = time.time()
             nuove = in_serie(icon_fasce(r), "I")
+            da_archiviare.append((f"{r:%Y%m%d%H}-icon2i.json.gz", r, nuove))
             fine = f"{r + timedelta(hours=72):%Y-%m-%dT%H:00:00Z}"
             code = {s: {k: v for k, v in f.items() if k >= fine} for s, f in serie.items()}  # tiene i giorni ECMWF
             unisci(nuove, r)
@@ -505,9 +538,13 @@ def aggiorna(stato):
             inizio = time.time()
             # se ICON-2I restasse fermo per giorni, ECMWF parte comunque dalla sua prima fascia
             da = max(istante(stato["icon"]) + timedelta(hours=72), r + timedelta(hours=3))
-            unisci(in_serie(ec_fasce(r, da), "E"), da)
+            nuove = in_serie(ec_fasce(r, da), "E")
+            da_archiviare.append((f"{r:%Y%m%d%H}-ecmwf.json.gz", r, nuove))
+            unisci(nuove, da)
             stato["ecmwf"], cambiato = f"{r:%Y-%m-%dT%H:00:00Z}", True
             log.info("Citta': ECMWF elaborato in %.0f secondi", time.time() - inizio)
+    except CampoMancante as e:
+        log.error("Citta': %s. Lo script va aggiornato; restano valide le ultime previsioni.", e)
     except DatiNonPronti as e:
         log.info("Citta': ECMWF non ancora completo, riprovo (%s)", str(e)[-100:])
     except Exception as e:
@@ -561,12 +598,14 @@ def giro(cfg):
         nomi = prepara(stato)
         log.info("Citta': previsioni pronte per %d localita'", len(CITTA))
         if not con_sito:
+            archivia()
             log.info("SFTP non configurato: previsioni create solo qui, nella cartella citta-dati.")
             return
         sito = E.Sito(cfg)
         for n in nomi:
             sito.carica(LOCALE / n, f"{CARTELLA}/{n}")
         log.info("Citta': ICON-2I %s, ECMWF %s PUBBLICATO sul sito", stato["icon"][:13], stato.get("ecmwf", "-")[:13])
+        archivia(sito)
     except paramiko.AuthenticationException:
         log.error("SFTP: utente o password rifiutati. Controlla i Secrets su GitHub o impostazioni.ini.")
     except Exception as e:
