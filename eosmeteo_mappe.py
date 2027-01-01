@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-EosMeteo - Mappe GFS (NOAA), ICON-EU (DWD) e ICON-2I (ItaliaMeteo) per https://eosmeteo.it/mappe/
-Versione 2.2
+EosMeteo - Mappe GFS (NOAA), ICON-EU (DWD), ICON-2I (ItaliaMeteo) ed ECMWF IFS per https://eosmeteo.it/mappe/
+Versione 3.0
 
 USO: doppio clic su questo file. Fa tutto da solo:
   - installa le librerie mancanti (solo la prima volta);
@@ -77,6 +77,7 @@ MODELLI = {
     "gfs": {"titolo": "GFS", "ente": "NOAA", "fonte": "Dati: NOAA GFS (pubblico dominio)"},
     "icon2i": {"titolo": "ICON-2I", "ente": "ItaliaMeteo", "fonte": "Dati: ItaliaMeteo-ARPAE ICON-2I (CC BY 4.0), elaborati"},
     "icon": {"titolo": "ICON-EU", "ente": "DWD", "fonte": "Dati: DWD ICON-EU (CC BY 4.0), elaborati"},
+    "ecmwf": {"titolo": "ECMWF", "ente": "ECMWF", "fonte": "Dati: ECMWF IFS (CC BY 4.0), elaborati"},
 }
 CITTA = (("Torino", 7.69, 45.07), ("Milano", 9.19, 45.46), ("Venezia", 12.33, 45.44),
          ("Bologna", 11.34, 44.49), ("Genova", 8.93, 44.41), ("Firenze", 11.26, 43.77),
@@ -116,7 +117,7 @@ def testo_run(run):
 
 
 # ------------------------------------------------------------------ rete
-AGENTE = {"User-Agent": "EosMeteo-mappe/2.2 (+https://eosmeteo.it)"}
+AGENTE = {"User-Agent": "EosMeteo-mappe/3.0 (+https://eosmeteo.it)"}
 sessione = requests.Session()
 sessione.headers.update(AGENTE)
 _locale = threading.local()
@@ -209,7 +210,7 @@ class Griglia:
         self.lon, self.lat = np.meshgrid(self.x, merc_inv(self.y))
 
 
-GRIGLIE = {"gfs": Griglia(0.05), "icon": Griglia(0.05), "icon2i": Griglia(0.025)}
+GRIGLIE = {"gfs": Griglia(0.05), "icon": Griglia(0.05), "icon2i": Griglia(0.025), "ecmwf": Griglia(0.05)}
 
 
 class InterpRegolare:
@@ -371,7 +372,7 @@ def icon_pronto(run):
 
 
 def a_sei_ore(campi_per_ora):
-    """Pioggia e neve di ICON sono cumulate dall'inizio del run: qui diventano somme di 6 ore."""
+    """Pioggia e neve di ICON ed ECMWF sono cumulate dall'inizio del run: qui diventano somme di 6 ore."""
     prima_tp = prima_neve = 0
     for ora, c in campi_per_ora:
         tp, neve = c["TOT_PREC"], c["SNOW_GSP"] + c["SNOW_CON"]
@@ -499,6 +500,111 @@ def icon2i_dati(run):
     yield from a_sei_ore((ora, {k: campo(k, ora) for k in ICON_CODICI}) for ora in SCADENZE)
 
 
+# ------------------------------------------------------------------ ECMWF
+ECMWF = ("https://data.ecmwf.int/forecasts", "https://storage.googleapis.com/ecmwf-open-data")  # originale e copia
+ECMWF_CAMPI = {"2t": {(0, 0, 0)}, "10u": {(0, 2, 2)}, "10v": {(0, 2, 3)}, "msl": {(0, 3, 0), (0, 3, 1)},
+               "tp": None, "sf": None}  # per pioggia e neve il codice dipende dalle unita': vedi in_millimetri
+
+
+def ecmwf_url(run, ora):
+    """Griglia a 0,1 gradi (circa 9 km), pubblicata circa due ore dopo quella a 0,25."""
+    return f"{run:%Y%m%d}/{run:%H}z/ifs/0p1/oper/{run:%Y%m%d%H}0000-{ora}h-oper-fc-sfc"
+
+
+def ecmwf_scarica(percorso, headers=None):
+    errore = None
+    for base in ECMWF:
+        try:
+            return scarica(f"{base}/{percorso}", headers=headers, tentativi=2)
+        except (DatiNonPronti, RuntimeError) as e:
+            errore = errore or e
+    raise errore
+
+
+def ecmwf_indice(run, ora):
+    """Dove si trova ogni campo dentro il file: cosi' si scaricano solo i pezzi che servono."""
+    pos = {}
+    for riga in ecmwf_scarica(ecmwf_url(run, ora) + ".index").decode("utf-8").splitlines():
+        if riga.strip():
+            d = json.loads(riga)
+            if d.get("levtype") == "sfc" and d.get("param") in ECMWF_CAMPI and str(d.get("step")) == str(ora):
+                pos[d["param"]] = (int(d["_offset"]), int(d["_length"]))
+    mancano = set(ECMWF_CAMPI) - set(pos)
+    if mancano:
+        raise DatiNonPronti(f"ECMWF +{ora}h: mancano {sorted(mancano)}")
+    return pos
+
+
+def ecmwf_pronto(run):
+    try:
+        ecmwf_indice(run, max(SCADENZE))
+        return True
+    except (DatiNonPronti, RuntimeError, ValueError):
+        return False
+
+
+def ecmwf_file(run, ora):
+    """I campi di una scadenza, come byte (gira in un filo separato: qui non si decodifica nulla)."""
+    out = {}
+    for nome, (inizio, lung) in ecmwf_indice(run, ora).items():
+        b = ecmwf_scarica(ecmwf_url(run, ora) + ".grib2", {"Range": f"bytes={inizio}-{inizio + lung - 1}"})
+        if len(b) != lung:
+            raise DatiNonPronti(f"ECMWF +{ora}h: {nome} incompleto")
+        out[nome] = controlla_grib(b, "ECMWF")
+    return out
+
+
+def in_millimetri(tp, sf, peso, ora):
+    """Pioggia e neve possono arrivare in metri o in millimetri: lo dice la media mondiale, circa 3 mm al giorno."""
+    media = lambda v: float(np.nansum(v * peso) / peso.sum()) * 24 / ora
+    k = 1000.0 if media(tp) < 0.1 else 1.0
+    if not 1 < media(tp) * k < 8 or not 0 <= media(sf) * k < media(tp) * k:
+        raise RuntimeError(f"ECMWF: unita' di pioggia o neve non riconosciute (media {media(tp):.3g}, {media(sf):.3g})")
+    return k
+
+
+def ecmwf_dati(run):
+    interp, peso = None, None
+
+    def scadenza(ora, blob):
+        nonlocal interp, peso
+        out, mondo = {}, {}
+        for nome in ECMWF_CAMPI:
+            for h in messaggi(blob.pop(nome)):
+                controlla_run(h, run)
+                if ec.codes_get_long(h, "endStep") != ora:
+                    raise RuntimeError("scadenza ECMWF inattesa")
+                cod = tuple(ec.codes_get_long(h, k) for k in ("discipline", "parameterCategory", "parameterNumber"))
+                if ECMWF_CAMPI[nome] and cod not in ECMWF_CAMPI[nome]:
+                    raise RuntimeError(f"il file ECMWF contiene {cod} al posto di {nome}")
+                v = valori(h)
+                if interp is None:
+                    lat, lon = ec.codes_get_array(h, "latitudes"), ec.codes_get_array(h, "longitudes")
+                    interp = InterpRegolare(lat, lon, GRIGLIE["ecmwf"])
+                    peso = np.cos(np.radians(lat)).astype("f4")
+                out[nome] = interp(v)
+                if nome in ("tp", "sf"):
+                    mondo[nome] = v.astype("f4")
+        k = in_millimetri(mondo["tp"], mondo["sf"], peso, ora)
+        return {"T_2M": out["2t"], "U_10M": out["10u"], "V_10M": out["10v"], "PMSL": out["msl"],
+                "TOT_PREC": out["tp"] * k, "SNOW_GSP": out["sf"] * k, "SNOW_CON": 0}
+
+    def campi():
+        with ThreadPoolExecutor(3) as fili:
+            attese = {}
+            try:
+                for n, ora in enumerate(SCADENZE):
+                    for o in SCADENZE[n:n + 3]:  # al massimo tre scadenze in memoria
+                        if o not in attese:
+                            attese[o] = fili.submit(ecmwf_file, run, o)
+                    yield ora, scadenza(ora, attese.pop(ora).result())
+            finally:
+                for x in attese.values():
+                    x.cancel()
+
+    yield from a_sei_ore(campi())  # anche qui pioggia e neve sono cumulate dall'inizio del run
+
+
 def esiste(url):
     try:
         return sessione.head(url, timeout=20, allow_redirects=True).status_code == 200
@@ -506,7 +612,8 @@ def esiste(url):
         return False
 
 
-SCARICA = {"gfs": (gfs_pronto, gfs_dati), "icon": (icon_pronto, icon_dati), "icon2i": (icon2i_pronto, icon2i_dati)}
+SCARICA = {"gfs": (gfs_pronto, gfs_dati), "icon": (icon_pronto, icon_dati), "icon2i": (icon2i_pronto, icon2i_dati),
+           "ecmwf": (ecmwf_pronto, ecmwf_dati)}
 
 
 LIMITI = {"t": (200, 335), "u": (-90, 90), "v": (-90, 90), "p": (90000, 108000), "tp": (-1, 1000), "neve": (-1, 1000)}
@@ -873,19 +980,19 @@ class Sito:
         self.t.close()
 
 
-def pubblica(cfg):
+def pubblica(cfg, prova=False):
     """Carica solo i modelli piu' recenti di quelli gia' online.
 
     Ogni modello ha sul sito due cartelle, "a" e "b": si riempie quella che la pagina non sta usando e solo alla
     fine l'indice passa alla nuova. Chi guarda il sito non vede mai mappe di run diversi mescolate.
     """
     qui = leggi_json(USCITA / INDICE).get("modelli", {})
-    if not qui:
-        return False
-    sito = Sito(cfg)
+    sito = Sito(cfg)  # si collega anche se non c'e' nulla da pubblicare: cosi' ogni giro prova utente, password e cartella
     fatti = []
     try:
         online = sito.leggi()
+        if prova:
+            log.info("Collegamento al sito: OK")
         mod = online.setdefault("modelli", {})
         for m, d in qui.items():
             if d["run"] <= mod.get(m, {}).get("run", ""):
@@ -973,18 +1080,19 @@ def giro(cfg):
             if r:
                 anteprima()
                 invia(cfg)  # subito, senza aspettare gli altri modelli
-    invia(cfg)  # recupera eventuali caricamenti non riusciti prima
+    invia(cfg, prova=True)  # recupera eventuali caricamenti non riusciti prima e verifica il collegamento
     if novita and not cfg["sftp"]["password"]:
         log.info("SFTP non configurato: mappe create solo qui. Compila impostazioni.ini per pubblicare.")
     return novita
 
 
-def invia(cfg):
+def invia(cfg, prova=False):
     if cfg["sftp"]["server"].strip() and cfg["sftp"]["password"]:
         try:
-            pubblica(cfg)
+            pubblica(cfg, prova)
         except paramiko.AuthenticationException:
-            log.error("SFTP: utente o password rifiutati. Correggi impostazioni.ini (non serve riavviare).")
+            log.error("SFTP: utente o password rifiutati. %s", "Aggiorna i Secrets EOSMETEO_SFTP_UTENTE e _PASSWORD su GitHub."
+                      if os.environ.get("GITHUB_ACTIONS") else "Correggi impostazioni.ini (non serve riavviare).")
         except paramiko.BadHostKeyException:
             log.error("SFTP: l'identita' del server e' cambiata, non carico nulla. Se IONOS ha spostato il sito, "
                       "cancella server_noti.txt.")
