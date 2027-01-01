@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 EosMeteo - Mappe GFS (NOAA), ICON-EU (DWD), ICON-2I (ItaliaMeteo) ed ECMWF IFS per https://eosmeteo.it/mappe/
-Versione 3.0
+Versione 3.1
 
 USO: doppio clic su questo file. Fa tutto da solo:
   - installa le librerie mancanti (solo la prima volta);
@@ -117,7 +117,7 @@ def testo_run(run):
 
 
 # ------------------------------------------------------------------ rete
-AGENTE = {"User-Agent": "EosMeteo-mappe/3.0 (+https://eosmeteo.it)"}
+AGENTE = {"User-Agent": "EosMeteo-mappe/3.1 (+https://eosmeteo.it)"}
 sessione = requests.Session()
 sessione.headers.update(AGENTE)
 _locale = threading.local()
@@ -943,7 +943,7 @@ class Sito:
         if dentro & {"wp-config.php", "wp-content", "mappe-dati"}:
             self.crea("mappe-dati")
             return "mappe-dati"
-        if dentro <= {*MODELLI, INDICE, INDICE + ".tmp", "aggiornamento.json", "aggiornamento.json.tmp"}:
+        if "mappe.json" in dentro or not dentro - {*MODELLI, "citta", INDICE + ".tmp", "aggiornamento.json", "aggiornamento.json.tmp"}:
             return "."
         raise RuntimeError("non riconosco la cartella del sito: scrivi il percorso in impostazioni.ini alla voce "
                            "'cartella' (contenuto trovato: " + ", ".join(sorted(dentro)[:8]) + ")")
