@@ -1,0 +1,34 @@
+name: Aggiorna meteo citta EosMeteo
+
+on:
+  schedule:
+    # ogni mezz'ora, lontano dallo scoccare dell'ora quando GitHub e' piu' carico
+    - cron: "26,56 * * * *"
+  workflow_dispatch: # pulsante "Run workflow" per lanciarlo a mano
+
+permissions:
+  contents: read
+
+concurrency: # mai due giri insieme
+  group: citta
+  cancel-in-progress: false
+
+jobs:
+  citta:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install --quiet -r requirements.txt
+      - name: Calcola le previsioni delle citta e pubblica
+        run: python eosmeteo_citta.py
+        env:
+          EOSMETEO_SFTP_SERVER: ${{ secrets.EOSMETEO_SFTP_SERVER }}
+          EOSMETEO_SFTP_UTENTE: ${{ secrets.EOSMETEO_SFTP_UTENTE }}
+          EOSMETEO_SFTP_PASSWORD: ${{ secrets.EOSMETEO_SFTP_PASSWORD }}
