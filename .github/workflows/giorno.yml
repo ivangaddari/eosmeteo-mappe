@@ -32,3 +32,11 @@ jobs:
           EOSMETEO_SFTP_SERVER: ${{ secrets.EOSMETEO_SFTP_SERVER }}
           EOSMETEO_SFTP_UTENTE: ${{ secrets.EOSMETEO_SFTP_UTENTE }}
           EOSMETEO_SFTP_PASSWORD: ${{ secrets.EOSMETEO_SFTP_PASSWORD }}
+      - name: Chiede al sito di controllare gli avvisi
+        if: always() # anche se la raccolta dei dati non e' riuscita: la sera qualcuno aspetta una risposta
+        run: |
+          for giro in 1 2 3 4 5 6 7 8; do
+            r=$(curl -fsS --max-time 60 --retry 2 --retry-delay 5 "https://eosmeteo.it/?eosmeteo=giro-avvisi") || { echo "::warning::Il sito non ha risposto al controllo degli avvisi"; exit 0; }
+            echo "Avvisi: $r"
+            case "$r" in *'"resta":true'*) sleep 2 ;; *) exit 0 ;; esac
+          done
