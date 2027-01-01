@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 EosMeteo - Meteo citta': previsioni automatiche per i capoluoghi italiani e alcune localita' sarde.
-Versione 1.2 - corretto il nome delle raffiche ECMWF; conserva ogni previsione in citta/archivio (servira' a "Il tuo giorno")
+Versione 1.3 - raccorda le temperature di ECMWF a quelle di ICON-2I; conserva ogni previsione in citta/archivio (servira' a "Il tuo giorno")
 
 Primi 3 giorni: ICON-2I (ItaliaMeteo, 2 km). Giorni successivi, fino al sesto: ECMWF IFS (9 km).
 Per ogni citta' sceglie il punto del modello piu' rappresentativo (terraferma, quota simile) e corregge la
@@ -20,6 +20,8 @@ QUI = E.QUI
 LOCALE = QUI / "citta-dati"
 CARTELLA = "citta"  # dentro la cartella delle mappe sul sito
 STATO = "serie.json"
+METODO = 2  # cambia quando cambiano i calcoli di ECMWF: il run gia' usato viene rielaborato una volta
+SOVRAPPOSTE = 24  # ore in cui si confrontano i due modelli per il raccordo
 da_archiviare = []  # (nome del file, run, previsioni) di ogni run elaborato in questo giro
 GRADI_PER_METRO = 0.0065
 UTC = timezone.utc
@@ -327,7 +329,7 @@ def ec_file(run, ora, campi):
 
 
 def ec_fasce(run, da):
-    """Fasce di 3 ore da ECMWF a partire dall'istante `da` (dove finisce ICON-2I) fino a +144 ore."""
+    """Fasce di 3 ore da ECMWF a partire dall'istante `da` fino a +144 ore."""
     ore = [h for h in range(0, EC_FINE + 1, 3) if run + timedelta(hours=h) >= da]
     if len(ore) < 2 or ore[0] == 0:
         raise RuntimeError("run ECMWF non compatibile con ICON-2I")
@@ -373,6 +375,47 @@ def ec_fasce(run, da):
                 "g": controlla("raffiche", np.maximum(a["10fg"], b["10fg"]) if ore[n] <= 90 else b["10fg"], -1, 90), "n": controlla("nubi", (a["tcc"] + b["tcc"]) / 2, -1, 101)}
             a = b
     return out
+
+
+def raccorda(fasce, serie, da):
+    """Toglie da ECMWF la differenza sistematica di temperatura rispetto a ICON-2I, citta' per citta'.
+
+    ECMWF (9 km) non vede bene le valli: a Bolzano puo' essere molto piu' freddo del vero. Nelle ore coperte da
+    entrambi i modelli si misura la differenza, distinta per ora del giorno, e la si applica ai giorni seguenti.
+    Restituisce solo le fasce da pubblicare, cioe' da `da` in poi."""
+    diff = {}
+    for inizio, d in fasce.items():
+        if inizio < da:
+            iso = f"{inizio:%Y-%m-%dT%H:00:00Z}"
+            icon = [serie[c["slug"]].get(iso, {}) for c in CITTA]
+            if all(f.get("m") == "I" for f in icon):
+                diff.setdefault(inizio.hour, []).append(np.array([f["t"] for f in icon]) - d["t"])
+    dopo = {k: v for k, v in fasce.items() if k >= da}
+    if len(diff) < 8:
+        log.warning("Citta': fasce in comune insufficienti, temperature ECMWF senza raccordo")
+        return dopo
+    ore = sorted(diff)
+    medie = np.array([np.mean(diff[h], 0) for h in ore])
+    # media con le ore vicine, perche' un solo giorno di confronto e' poco; mai oltre 8 gradi
+    medie = ((np.roll(medie, 1, 0) + 2 * medie + np.roll(medie, -1, 0)) / 4).clip(-8, 8)
+    for inizio, d in dopo.items():
+        for k in ("t", "tn", "tx"):
+            d[k] = d[k] + medie[ore.index(inizio.hour)]
+    media = medie.mean(0)
+    peggio = np.argsort(-np.abs(media))[:5]
+    log.info("Citta': raccordo ECMWF, correzione mediana %.1f gradi; le maggiori: %s", np.median(np.abs(media)),
+             ", ".join(f"{CITTA[i]['nome']} {media[i]:+.1f}" for i in peggio))
+    return dopo
+
+
+def controlla_salto(serie, da):
+    """Scrive nel registro di quanto cambia la temperatura nel punto in cui si passa da un modello all'altro."""
+    prima, dopo = (f"{da + timedelta(hours=h):%Y-%m-%dT%H:00:00Z}" for h in (-3, 0))
+    s = [(abs(f[dopo]["t"] - f[prima]["t"]), c["nome"]) for c in CITTA for f in [serie[c["slug"]]] if prima in f and dopo in f]
+    if s:
+        s.sort(reverse=True)
+        log.info("Citta': cambio di modello, salto mediano %.1f gradi; i maggiori: %s", s[len(s) // 2][0],
+                 ", ".join(f"{n} {v:.1f}" for v, n in s[:5]))
 
 
 # ------------------------------------------------------------------ dalla fascia al simbolo
@@ -532,15 +575,18 @@ def aggiorna(stato):
         return False
     try:
         # se ICON-2I e' avanzato, ECMWF gia' usato va bene lo stesso: copre comunque i giorni successivi
-        r = piu_recente(ec_pronto, stato.get("ecmwf", ""))
+        r = piu_recente(ec_pronto, stato.get("ecmwf", "") if stato.get("metodo") == METODO else "")
         if r:
             log.info("Citta': scarico ECMWF, run %s", E.testo_run(r))
             inizio = time.time()
             # se ICON-2I restasse fermo per giorni, ECMWF parte comunque dalla sua prima fascia
             da = max(istante(stato["icon"]) + timedelta(hours=72), r + timedelta(hours=3))
-            nuove = in_serie(ec_fasce(r, da), "E")
-            da_archiviare.append((f"{r:%Y%m%d%H}-ecmwf.json.gz", r, nuove))
-            unisci(nuove, da)
+            fasce = ec_fasce(r, max(da - timedelta(hours=SOVRAPPOSTE), r + timedelta(hours=3)))
+            # in archivio va la previsione originale di ECMWF, comprese le ore in comune con ICON-2I
+            da_archiviare.append((f"{r:%Y%m%d%H}-ecmwf.json.gz", r, in_serie(fasce, "E")))
+            unisci(in_serie(raccorda(fasce, serie, da), "E"), da)
+            controlla_salto(serie, da)
+            stato["metodo"] = METODO
             stato["ecmwf"], cambiato = f"{r:%Y-%m-%dT%H:00:00Z}", True
             log.info("Citta': ECMWF elaborato in %.0f secondi", time.time() - inizio)
     except CampoMancante as e:
