@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 EosMeteo - Meteo citta': previsioni automatiche per capoluoghi, mare, montagna, laghi e molte localita' sarde.
+Versione 1.6 - un run ICON-2I con ore mancanti alla fonte viene scartato: restano le previsioni del run precedente
 Versione 1.5 - ICON-2I si aggiorna anche se nel run mancano quota e terra/mare: sono fisse, si riprendono da un run precedente
 Versione 1.4 - 398 localita' in piu'; una localita' nuova non ferma piu' quelle gia' online
 Versione 1.3 - raccorda le temperature di ECMWF a quelle di ICON-2I; conserva ogni previsione in citta/archivio (servira' a "Il tuo giorno")
@@ -625,7 +626,7 @@ motivo = {}  # perche' un run non e' ancora utilizzabile
 
 
 def icon_pronto(run):
-    if run.hour not in (0, 12):
+    if run.hour not in (0, 12) or run in scartati:
         return False
     try:
         for c in ICON_CAMPI:
@@ -636,6 +637,11 @@ def icon_pronto(run):
         return False
 
 
+class RunIncompleto(DatiNonPronti):
+    """Alla fonte mancano delle ore: il run non si usa, inventarle potrebbe nascondere una raffica o un temporale."""
+
+
+scartati = set()  # run ICON-2I incompleti trovati in questo giro
 punti_noti = {}  # punti del modello gia' scelti, conservati insieme allo stato
 
 
@@ -684,7 +690,12 @@ def icon_fasce(run):
 
     def prendi(campo):  # in un filo separato: solo byte, nessuna decodifica
         f = E.FileOrario(run, campo)
-        return [f.leggi(h) for h in ICON_CAMPI[campo]]
+        try:
+            return [f.leggi(h) for h in ICON_CAMPI[campo]]
+        except RuntimeError as e:
+            if "manca la scadenza" in str(e):
+                raise RunIncompleto(str(e)) from e
+            raise
 
     d = {}
     with ThreadPoolExecutor(3) as fili:
@@ -1000,11 +1011,20 @@ def aggiorna(stato):
     punti_noti.update(stato.get("punti") or {})
     vecchio_icon = "" if nuove_loc else stato.get("icon", "")
     try:
+        scartati.clear()
         r = piu_recente(icon_pronto, vecchio_icon)
-        if r:
+        fasce_icon = None
+        while r and fasce_icon is None:
             log.info("Citta': scarico ICON-2I, run %s", E.testo_run(r))
             inizio = time.time()
-            nuove = in_serie(icon_fasce(r), "I")
+            try:
+                fasce_icon = icon_fasce(r)
+            except RunIncompleto as e:
+                log.warning("Citta': run ICON-2I %s incompleto alla fonte (%s), non lo uso", E.testo_run(r), e)
+                scartati.add(r)
+                r = piu_recente(icon_pronto, vecchio_icon)
+        if r:
+            nuove = in_serie(fasce_icon, "I")
             da_archiviare.append((f"{r:%Y%m%d%H}-icon2i.json.gz", r, nuove))
             fine = f"{r + timedelta(hours=72):%Y-%m-%dT%H:00:00Z}"
             code = {s: {k: v for k, v in f.items() if k >= fine} for s, f in serie.items()}  # tiene i giorni ECMWF
