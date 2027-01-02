@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """
 EosMeteo - Meteo citta': previsioni automatiche per capoluoghi, mare, montagna, laghi e molte localita' sarde.
+Versione 1.5 - ICON-2I si aggiorna anche se nel run mancano quota e terra/mare: sono fisse, si riprendono da un run precedente
 Versione 1.4 - 398 localita' in piu'; una localita' nuova non ferma piu' quelle gia' online
 Versione 1.3 - raccorda le temperature di ECMWF a quelle di ICON-2I; conserva ogni previsione in citta/archivio (servira' a "Il tuo giorno")
 
@@ -9,7 +10,7 @@ Per ogni citta' sceglie il punto del modello piu' rappresentativo (terraferma, q
 temperatura in base alla differenza di quota. Usa le funzioni di eosmeteo_mappe.py, che deve stare accanto.
 USO: doppio clic, oppure dal pianificatore di GitHub. Impostazioni in impostazioni.ini, come per le mappe.
 """
-import gzip, json, math, os, re, shutil, sys, threading, time, unicodedata
+import gzip, json, math, os, re, shutil, sys, threading, time, unicodedata, zlib
 import logging, logging.handlers
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -627,7 +628,7 @@ def icon_pronto(run):
     if run.hour not in (0, 12):
         return False
     try:
-        for c in (*ICON_CAMPI, "HSURF", "FR_LAND"):
+        for c in ICON_CAMPI:
             E.FileOrario(run, c)
         return True
     except (DatiNonPronti, RuntimeError) as e:
@@ -635,13 +636,48 @@ def icon_pronto(run):
         return False
 
 
+punti_noti = {}  # punti del modello gia' scelti, conservati insieme allo stato
+
+
+def icon_punti(run):
+    """Punto del modello e sua quota per ogni citta'. Quota e terra/mare non cambiano da un run all'altro:
+    se in questo run mancano si usano quelle di un run precedente, e in ultimo i punti scelti l'ultima volta."""
+    firma = f"{zlib.crc32(ELENCO.encode('utf-8')):08x}"
+    for k in range(6):  # la fonte conserva circa tre giorni
+        r = run - timedelta(hours=12 * k)
+        try:
+            fisso = {c: E.FileOrario(r, c).leggi(0) for c in ("HSURF", "FR_LAND")}
+        except (DatiNonPronti, RuntimeError):
+            continue
+        lat, lon = coordinate(fisso["HSURF"])
+        quota, terra = leggi(fisso["HSURF"], r), leggi(fisso["FR_LAND"], r)
+        controlla("quota", quota, -500, 5000)
+        punti, q = scegli_punti(lat, lon, quota, percento(terra) / 100)
+        if k:
+            log.info("ICON-2I: quota e terra/mare assenti in questo run, riprese dal run %s", E.testo_run(r))
+        punti_noti.clear()
+        punti_noti.update(firma=firma, n=len(lat), punti=[int(x) for x in punti], quota=[round(float(x), 1) for x in q])
+        return punti, q, len(lat)
+    if punti_noti.get("firma") == firma:
+        log.info("ICON-2I: quota e terra/mare assenti alla fonte, uso i punti gia' scelti")
+        return np.array(punti_noti["punti"]), np.array(punti_noti["quota"], float), punti_noti["n"]
+    raise DatiNonPronti("ICON-2I: quota e terra/mare non disponibili")
+
+
+def stessa_griglia(blob, punti, n):
+    """I punti scelti valgono solo se la griglia e' la stessa: devono cadere accanto alle citta'."""
+    lat, lon = coordinate(blob)
+    if len(lat) != n:
+        raise RuntimeError("la griglia di ICON-2I e' cambiata")
+    lo = (lon[punti] + 180) % 360 - 180
+    km = np.hypot((lat[punti] - LA) * 111.2, (lo - LO) * 111.2 * np.cos(np.radians(LA)))
+    if km.max() > 8:
+        raise RuntimeError(f"ICON-2I: punto a {km.max():.0f} km dalla citta', la griglia e' cambiata")
+
+
 def icon_fasce(run):
     """Fasce di 3 ore dal run ICON-2I: {inizio: {campo: valori per citta'}}"""
-    fisso = {c: E.FileOrario(run, c).leggi(0) for c in ("HSURF", "FR_LAND")}
-    lat, lon = coordinate(fisso["HSURF"])
-    quota, terra = leggi(fisso["HSURF"], run), leggi(fisso["FR_LAND"], run)
-    controlla("quota", quota, -500, 5000)
-    punti, q = scegli_punti(lat, lon, quota, percento(terra) / 100)
+    punti, q, n = icon_punti(run)
     correzione = (q - QUOTA) * GRADI_PER_METRO
     log.info("ICON-2I: differenza di quota punto-citta', mediana %.0f m, massima %.0f m",
              np.median(np.abs(q - QUOTA)), np.abs(q - QUOTA).max())
@@ -655,6 +691,8 @@ def icon_fasce(run):
         attese = {c: fili.submit(prendi, c) for c in ICON_CAMPI}
         for c in ICON_CAMPI:
             blob = attese.pop(c).result()
+            if c == "T_2M":
+                stessa_griglia(blob[0], punti, n)
             d[c] = {h: leggi(b, run, h)[punti] for h, b in zip(ICON_CAMPI[c], blob)}
             del blob
     t = {h: controlla("temperatura", v - 273.15, -45, 50) for h, v in d["T_2M"].items()}
@@ -958,6 +996,8 @@ def aggiorna(stato):
     nuove_loc = [c["nome"] for c in CITTA if not serie[c["slug"]]]
     if nuove_loc:
         log.info("Citta': %d localita' nuove, riprendo gli ultimi dati per tutte", len(nuove_loc))
+    punti_noti.clear()
+    punti_noti.update(stato.get("punti") or {})
     vecchio_icon = "" if nuove_loc else stato.get("icon", "")
     try:
         r = piu_recente(icon_pronto, vecchio_icon)
@@ -972,6 +1012,7 @@ def aggiorna(stato):
             for s in code:
                 serie[s].update(code[s])
             stato["icon"], cambiato = f"{r:%Y-%m-%dT%H:00:00Z}", True
+            stato["punti"] = dict(punti_noti)
             log.info("Citta': ICON-2I elaborato in %.0f secondi", time.time() - inizio)
     except DatiNonPronti as e:
         log.info("Citta': ICON-2I non ancora completo, riprovo (%s)", str(e)[-100:])
