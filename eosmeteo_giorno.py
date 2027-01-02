@@ -242,7 +242,7 @@ def prepara(storia):
     diff = differenze(storia)
     shutil.rmtree(LOCALE, ignore_errors=True)
     LOCALE.mkdir()
-    adesso = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}"
+    adesso, senza, pronti = f"{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}", [], []
     for c in C.CITTA:
         s, runs = c["slug"], []
         for m in storia:
@@ -256,13 +256,19 @@ def prepara(storia):
                 if ff:
                     runs.append({"m": m, "r": r, "f": ff})
         if not runs:
-            raise RuntimeError(f"nessun dato per {c['nome']}")
+            senza.append(c["nome"])
+            continue
+        pronti.append(s)
         (LOCALE / f"{s}.json").write_text(json.dumps({"aggiornato": adesso, "nome": c["nome"], "regione": c["regione"],
                                                       "runs": runs}, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    if not pronti:
+        raise RuntimeError("nessun dato per nessuna localita'")
+    if senza:
+        log.warning("Giorno: %d localita' ancora senza dati (%s...)", len(senza), ", ".join(senza[:5]))
     (LOCALE / STORIA).write_bytes(gzip.compress(json.dumps(storia, separators=(",", ":")).encode(), 6, mtime=0))
     E.scrivi_json(LOCALE / "stato.json", {"aggiornato": adesso, **{NOMI[m]: max(storia[m], default="") for m in storia},
                                           "run conservati": {NOMI[m]: len(storia[m]) for m in storia}})
-    return [f"{s}.json" for s in SLUG] + ["stato.json", STORIA]
+    return [f"{s}.json" for s in pronti] + ["stato.json", STORIA]
 
 
 # ------------------------------------------------------------------ giro
@@ -278,6 +284,10 @@ def ultimo(pronto, fatti):
         r -= timedelta(hours=12)
     log.warning("Giorno: nessun run utilizzabile da oltre un giorno")
     return None
+
+
+def incompleto(run):
+    return any(s not in run for s in SLUG)
 
 
 def leggi_remoto(sito, nome):
@@ -307,8 +317,11 @@ def giro(cfg):
         vecchio = chiave(datetime.now(UTC) - timedelta(days=4))
         for n in sorted(sito.f.listdir(f"{sito.base}/{ARCHIVIO}")):
             x = re.fullmatch(r"(\d{10})-icon2i\.json\.gz", n)
-            if x and x[1] >= vecchio and x[1] not in storia["I"]:
+            # si rilegge anche l'ultimo run gia' preso, se allora mancavano le localita' aggiunte dopo
+            if x and x[1] >= vecchio and (x[1] not in storia["I"] or (x[1] == max(storia["I"]) and incompleto(storia["I"][x[1]]))):
                 r, dati = da_archivio(leggi_remoto(sito, f"{ARCHIVIO}/{n}"))
+                if len(dati) <= len(storia["I"].get(r, {})):
+                    continue
                 storia["I"][r] = dati
                 nuovi.append(("I", r))
                 log.info("Giorno: ICON-2I %s preso dall'archivio", r)
@@ -317,7 +330,10 @@ def giro(cfg):
 
         for m, pronto, scarica in (("G", gfs_pronto, gfs_run), ("E", ec_pronto, ec_run)):
             try:
-                r = ultimo(pronto, storia[m])
+                fatti = dict(storia[m])
+                if fatti and incompleto(fatti[max(fatti)]):  # localita' aggiunte dopo: l'ultimo run si riprende per tutte
+                    del fatti[max(fatti)]
+                r = ultimo(pronto, fatti)
                 if r:
                     log.info("Giorno: scarico %s fino a 15 giorni, run %s", NOMI[m], E.testo_run(r))
                     inizio = time.time()
